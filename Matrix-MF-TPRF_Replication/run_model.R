@@ -161,6 +161,10 @@ components <- list(
   # Asymptotic normality of the Pass 1 estimator
   
   an = "scripts/02_monte_carlo/03_an_pass1.R",
+
+  # Asymptotic normality of the Pass 2 and Pass 3 estimators
+
+  an_pass23 = "scripts/02_monte_carlo/04_an_pass2_pass3.R",
   
   
   # --------------------------------------------------------------------------

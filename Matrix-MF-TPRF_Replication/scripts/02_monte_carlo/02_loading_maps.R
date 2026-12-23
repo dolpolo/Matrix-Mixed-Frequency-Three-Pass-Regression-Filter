@@ -5,7 +5,7 @@ path_main <- normalizePath(getwd(), winslash = "/", mustWork = TRUE)
 # Original: MonteCarlo_simulation/matrix.loading.main.R
 
 # =============================================================================
-# MONTE CARLO -- ONE-DRAW LOADING STRUCTURE COMPARISON (NO NOWCASTING)
+# MONTE CARLO -- ONE-DRAW MONTHLY LOADING STRUCTURE COMPARISON (NO NOWCASTING)
 # =============================================================================
 # Place THIS file in your code project, e.g.
 #   <path_main>/MonteCarlo_simulation/matrix.loading.main.R
@@ -42,8 +42,8 @@ rhoE_choice <- 0.90
 seed_choice <- 1712L
 
 # First factor always has the original rhoF = 0.90.
-# The remaining K-1 factors need different persistences if the ONLY proxy
-# is scalar GDP with lags (equal AR dynamics give insufficient proxy rank).
+# Retain the distinct factor persistences of the original DGP so that
+# changing the proxy construction does not change the simulated panel.
 # NULL uses (2,1): (.90,.60), (1,2): (.90,.45),
 #           (2,2): (.90,.60,.45,.30).
 # These are products of diagonal A_F and B_F, preserving matrix AR dynamics.
@@ -53,9 +53,9 @@ rhoF_choice <- NULL
 # Example r=(2,2): c(1,1,1,1). Must have K nonzero values.
 target_weights_choice <- NULL
 
-# Number of lags of the SAME simulated quarterly GDP proxy.
-# Must be at least K. More lags enlarge the proxy space but are not guaranteed
-# to strengthen weak factors; check reported proxy_strength and angles.
+# Total number of common monthly proxies: z_t and sequential TPRF residuals.
+# The same proxy matrix is used by both estimators. Must be at least K.
+# Check the reported proxy_strength and principal angles for weak directions.
 Lproxy_choice <- max(4L, K)
 projected_updates_choice <- 1L
 
@@ -86,13 +86,27 @@ dgp_params <- make_dgp_params(
   delta_r = 0.30,
   delta_c = 0.30,
   quarterly_obs_month = 3,
-  ragged_edge = TRUE
+  ragged_edge = FALSE
 )
+
+# The shared DGP helper enforces at least one quarterly variable. For this
+# diagnostic only, relabel all variables as monthly and set release delays
+# to zero. This preserves the original raw simulated panel and flow/stock
+# ordering; no quarterly aggregate is used by either estimator.
+dgp_params$var_type <- sub("^quarterly_", "monthly_", dgp_params$var_type)
+dgp_params$Nm <- p2_choice
+dgp_params$Nq <- 0L
+dgp_params$n_m_flow <- sum(dgp_params$var_type == "monthly_flow")
+dgp_params$n_m_stock <- sum(dgp_params$var_type == "monthly_stock")
+dgp_params$n_q_flow <- 0L
+dgp_params$n_q_stock <- 0L
+dgp_params$monthly_release_delay <- rep(0L, p2_choice)
+dgp_params$quarterly_release_delay <- integer(0L)
 
 # ============================================================================
 # 4. FIT AND SAVE
 # ============================================================================
-suffix <- paste0("loading_r", r_choice[1L], "x", r_choice[2L],
+suffix <- paste0("loading_monthly_residual_r", r_choice[1L], "x", r_choice[2L],
                  "_T", Tm_choice, "_p", p1_choice, "x", p2_choice,
                  "_rG", rhoG_choice, "_rE", rhoE_choice)
 out_dir <- file.path(path_main,
@@ -105,10 +119,29 @@ loading_result <- run_loading_structure_comparison(
   rhoF_factors = rhoF_choice,
   target_weights = target_weights_choice,
   Lproxy = Lproxy_choice,
-  projected_updates = projected_updates_choice
+  projected_updates = projected_updates_choice,
+  monthly_only = TRUE
 )
 
 message("Completed loading experiment: ", paste(r_choice, collapse = "x"))
 message("Results saved to: ", out_dir)
+message("Proxy construction: ", loading_result$fit$proxy_method)
+message("Observations used: ", loading_result$fit$n_used)
 message("Proxy strength d[K]/d[1] = ",
         signif(loading_result$fit$proxy_strength, 3))
+
+# ============================================================================
+# 5. PUBLISH FIGURE 2
+# ============================================================================
+
+fig_dir <- file.path(path_main, "results", "paper", "main", "figures")
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+rank_tag <- paste(r_choice, collapse = "x")
+for (ext in c("pdf", "png")) {
+  src <- file.path(out_dir, paste0("01_matrix_vs_vector_", rank_tag, ".", ext))
+  dst <- file.path(fig_dir, paste0("figure_02_matrix_vs_vector_loading_maps.", ext))
+  if (!file.copy(src, dst, overwrite = TRUE)) {
+    stop("Unable to publish Figure 2: ", dst)
+  }
+}
+message("Published monthly loading comparison to: ", fig_dir)

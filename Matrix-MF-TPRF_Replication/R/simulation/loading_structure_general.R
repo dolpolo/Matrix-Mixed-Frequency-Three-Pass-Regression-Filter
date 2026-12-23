@@ -13,9 +13,14 @@
 #   Matrix: targeted row/column spectral moments + bilateral projections.
 #   Vector: unrestricted rank-K PCA of proxy-projected vec(X).
 # Both methods use exactly the same panel, proxy basis and estimation dates.
+# In the monthly design, the common proxy basis is constructed by sequential
+# residualization using the existing vector TPRF autoproxy routine.
+# The legacy quarterly design retains the original lag-based proxies.
 #
 # The ORIGINAL DGP is not modified. We draw it with r1=r2=1 and extend the
-# existing predictive part, keeping its G, Xi, release specifications and F11.
+# existing predictive part, keeping its G, Xi and F11. The optional monthly
+# design uses the raw monthly panel and a monthly proxy; the legacy mixed-
+# frequency design remains available with monthly_only = FALSE.
 # =============================================================================
 
 loading_factor_labels <- function(r = c(2L, 1L)) {
@@ -42,7 +47,8 @@ loading_default_rho <- function(r, rho_f1) {
 # Extend the baseline 1x1 simulation to an r1 x r2 predictive factor.
 simulate_loading_dgp <- function(params, r = c(2L, 1L),
                                  rhoF_factors = NULL,
-                                 target_weights = NULL) {
+                                 target_weights = NULL,
+                                 monthly_only = FALSE) {
   labels <- loading_factor_labels(r)
   r <- as.integer(r)
   K <- prod(r)
@@ -73,7 +79,7 @@ simulate_loading_dgp <- function(params, r = c(2L, 1L),
   rho_distances <- abs(outer(rhoF_factors, rhoF_factors, "-"))
   diag(rho_distances) <- Inf
   if (any(rho_distances < 1e-8)) {
-    stop("The K factor persistences must be distinct when using GDP lags.")
+    stop("The K factor persistences must be distinct in this simulation design.")
   }
   if (all(r == c(2L, 2L)) &&
       abs(rhoF_factors[1L] * rhoF_factors[4L] -
@@ -196,6 +202,16 @@ simulate_loading_dgp <- function(params, r = c(2L, 1L),
   sim$params$target_weights <- target_weights
   sim$params$sigma_y <- sigma_y
   sim$factor_labels <- labels
+  
+  # The single-frequency exercise uses the same latent monthly panel and
+  # target signal. Draw the monthly proxy AFTER constructing all original
+  # factors and loadings, so their seeded realizations remain unchanged.
+  if (isTRUE(monthly_only)) {
+    sim$truth$z_monthly_signal <- as.numeric(y_signal %*% w)
+    sim$truth$z_monthly <- sim$truth$z_monthly_signal +
+      stats::rnorm(Tm, sd = params$sigma_z)
+  }
+  sim$loading_frequency <- if (isTRUE(monthly_only)) "monthly" else "quarterly"
   sim
 }
 
@@ -217,10 +233,9 @@ loading_subspace_diagnostics <- function(Q_est, Q_ref) {
 }
 
 
-# Targeted Pass-1 loading extraction from the original mixed quarterly panel.
-# Flow variables use quarterly SUMS; stock variables use quarterly MEANS.
-# Thus the true quarterly column loading C_q equals D*C, with D_jj=3 for
-# flows and D_jj=1 for stocks. This preserves the low-rank matrix structure.
+# Targeted Pass-1 loading extraction. The single-frequency version uses
+# the complete raw monthly panel and the monthly proxy. The original
+# quarterly version uses sums for flows and means for stocks.
 estimate_loading_structure <- function(sim, Lproxy = NULL,
                                        projected_updates = 1L) {
   r <- as.integer(c(sim$params$r1, sim$params$r2))
@@ -240,25 +255,60 @@ estimate_loading_structure <- function(sim, Lproxy = NULL,
   }
   projected_updates <- as.integer(projected_updates)
   
-  Xq <- sim$truth$X_quarterly_lf_raw
-  d <- dim(Xq)
-  if (length(d) != 3L) stop("Missing complete quarterly predictor tensor.")
-  Tq <- d[1L]
+  monthly_only <- identical(sim$loading_frequency, "monthly")
+  if (monthly_only) {
+    X_panel <- sim$truth$X_monthly_raw
+    z <- sim$truth$z_monthly
+  } else {
+    X_panel <- sim$truth$X_quarterly_lf_raw
+    z <- sim$truth$z_quarterly
+  }
+  d <- dim(X_panel)
+  if (length(d) != 3L) stop("Missing complete predictor tensor.")
+  T_obs <- d[1L]
   p1 <- d[2L]
   p2 <- d[3L]
-  if (any(!is.finite(Xq))) stop("This diagnostic requires true completed Xq.")
-  z <- sim$truth$z_quarterly
-  if (length(z) != Tq || Lproxy >= Tq - 10L) {
-    stop("GDP proxy and Xq are not aligned, or T is too short for Lproxy.")
+  if (any(!is.finite(X_panel))) stop("This diagnostic requires a complete panel.")
+  if (length(z) != T_obs || Lproxy >= T_obs - 10L) {
+    stop("Proxy and predictor panel are not aligned, or T is too short for Lproxy.")
   }
   
   # R vec(X) convention: countries vary fastest; C %x% R.
-  X <- t(matrix(aperm(Xq, c(2L, 3L, 1L)),
-                nrow = p1 * p2, ncol = Tq))
-  Zraw <- sapply(0:(Lproxy - 1L), function(h) {
-    if (h == 0L) z else c(rep(NA_real_, h), head(z, -h))
-  })
-  Zraw <- matrix(Zraw, nrow = Tq, ncol = Lproxy)
+  X <- t(matrix(aperm(X_panel, c(2L, 3L, 1L)),
+                nrow = p1 * p2, ncol = T_obs))
+  # Construct ONE common proxy system before fitting either loading space.
+  if (monthly_only) {
+    # Reuse the same automatic proxy construction as the empirical vector TPRF.
+    # The function's historical argument names X_lf and y_q do not imply
+    # quarterly aggregation: here both inputs are observed monthly.
+    # It starts with z_t, then uses one-step-ahead TPRF fitted residuals.
+    # Its first-period convention (residual = z_1) is retained unchanged.
+    proxy_script <- file.path("R", "vector", "mf.tprf.R")
+    if (!file.exists(proxy_script)) {
+      stop("Missing common autoproxy implementation: ", proxy_script)
+    }
+    proxy_env <- new.env(parent = globalenv())
+    sys.source(proxy_script, envir = proxy_env)
+    Zraw <- proxy_env$build_autoproxy_3prf(
+      X_lf = X,
+      y_q = as.numeric(z),
+      Lproxy = Lproxy
+    )
+    colnames(Zraw) <- c("z_t", paste0("e", seq_len(Lproxy - 1L)))
+    if (!identical(dim(Zraw), c(T_obs, Lproxy)) ||
+        any(!is.finite(Zraw))) {
+      stop("Invalid monthly residual proxy matrix.")
+    }
+    proxy_method <- "common_vector_tprf_residuals"
+  } else {
+    # Preserve the original quarterly exercise for legacy callers.
+    Zraw <- sapply(0:(Lproxy - 1L), function(h) {
+      if (h == 0L) z else c(rep(NA_real_, h), head(z, -h))
+    })
+    Zraw <- matrix(Zraw, nrow = T_obs, ncol = Lproxy)
+    colnames(Zraw) <- paste0("lag", 0:(Lproxy - 1L))
+    proxy_method <- "target_lags"
+  }
   keep <- stats::complete.cases(Zraw)
   if (sum(keep) <= Lproxy + 10L) {
     stop("Insufficient complete proxy observations.")
@@ -267,9 +317,9 @@ estimate_loading_structure <- function(sim, Lproxy = NULL,
   Z <- Zraw[keep, , drop = FALSE]
   X <- sweep(X, 2L, colMeans(X), "-")
   Z <- scale(Z, center = TRUE, scale = TRUE)
-  if (any(!is.finite(Z))) stop("The GDP proxy has a constant lag column.")
+  if (any(!is.finite(Z))) stop("The common proxy matrix contains a constant column.")
   zqr <- qr(Z)
-  if (zqr$rank < Lproxy) stop("GDP proxy lags are linearly dependent.")
+  if (zqr$rank < Lproxy) stop("The common proxy columns are linearly dependent.")
   Qz <- qr.Q(zqr, complete = FALSE)[, seq_len(Lproxy), drop = FALSE]
   
   # Same proxy projection for both estimators.
@@ -317,11 +367,13 @@ estimate_loading_structure <- function(sim, Lproxy = NULL,
   }
   Qmat <- kronecker(Chat, Rhat)
   
-  # Population loading space on THE SAME mixed-frequency quarterly scale.
+  # Population loading space on the same frequency as the fitted panel.
   Rtrue <- sim$loadings$R_signal
   Ctrue <- sim$loadings$C_signal
-  flow <- grepl("_flow$", sim$params$var_type)
-  Ctrue[flow, ] <- 3 * Ctrue[flow, , drop = FALSE]
+  if (!monthly_only) {
+    flow <- grepl("_flow$", sim$params$var_type)
+    Ctrue[flow, ] <- 3 * Ctrue[flow, , drop = FALSE]
+  }
   Qrtrue <- qr.Q(qr(Rtrue))[, seq_len(r[1L]), drop = FALSE]
   Qctrue <- qr.Q(qr(Ctrue))[, seq_len(r[2L]), drop = FALSE]
   Qtrue <- kronecker(Qctrue, Qrtrue)
@@ -370,8 +422,13 @@ estimate_loading_structure <- function(sim, Lproxy = NULL,
        R_hat = Rhat, C_hat = Chat, metrics = metrics, angles = angles,
        separability = separability, labels = loading_factor_labels(r),
        p1 = p1, p2 = p2, r = r, K = K,
-       n_monthly_vars = sim$params$Nm, n_used = sum(keep),
-       proxy_strength = strength)
+       n_monthly_vars = if (monthly_only) p2 else sim$params$Nm,
+       loading_frequency = if (monthly_only) "monthly" else "quarterly",
+       n_used = sum(keep),
+       proxy_strength = strength,
+       proxy_method = proxy_method,
+       proxy_raw = Zraw,
+       proxy_basis = Qz)
 }
 
 
@@ -390,9 +447,10 @@ plot_loading_structure <- function(fit, filename = NULL,
       p1 < 1L || p2 < 2L || !(K %in% c(2L, 4L))) {
     stop("Invalid panel dimensions or predictive factor count in fit.")
   }
-  if (length(Nm) != 1L || is.na(Nm) || Nm < 1L || Nm >= p2) {
-    stop("fit$n_monthly_vars must lie strictly between 0 and p2.")
+  if (length(Nm) != 1L || is.na(Nm) || Nm < 1L || Nm > p2) {
+    stop("fit$n_monthly_vars must lie between 1 and p2.")
   }
+  mixed_frequency <- Nm < p2
   if (length(fit$labels) != K ||
       any(!grepl("^f[0-9]+$", fit$labels))) {
     stop("Expected factor labels such as f11, f21, f12, f22.")
@@ -469,8 +527,12 @@ plot_loading_structure <- function(fit, filename = NULL,
     divider <- left + panel_width * Nm / p2
     
     # Grey heading exactly as wide as the heatmap beneath it.
-    header_y <- 0.948
     header_height <- 0.062
+    header_y <- if (mixed_frequency) {
+      0.948
+    } else {
+      panel_bottom[1L] + panel_height + 0.010 + header_height / 2
+    }
     add(grid::rectGrob(x = (left + right) / 2, y = header_y,
                        width = panel_width, height = header_height,
                        default.units = "npc",
@@ -484,20 +546,23 @@ plot_loading_structure <- function(fit, filename = NULL,
                        gp = grid::gpar(col = ink, fontsize = 16,
                                        fontface = "bold")))
     
-    # Two scientific brackets placed ABOVE the first row of heatmaps.
-    for (ends in list(c(left, divider), c(divider, right))) {
-      a <- ends[1L] + 0.0012
-      b <- ends[2L] - 0.0012
-      add_line(a, 0.834, b, 0.834, linewidth = 0.85)
-      add_line(a, 0.834, a, 0.823, linewidth = 0.85)
-      add_line(b, 0.834, b, 0.823, linewidth = 0.85)
+    if (mixed_frequency) {
+      # Two scientific brackets placed ABOVE the first row of heatmaps.
+      for (ends in list(c(left, divider), c(divider, right))) {
+        a <- ends[1L] + 0.0012
+        b <- ends[2L] - 0.0012
+        add_line(a, 0.834, b, 0.834, linewidth = 0.85)
+        add_line(a, 0.834, a, 0.823, linewidth = 0.85)
+        add_line(b, 0.834, b, 0.823, linewidth = 0.85)
+      }
+      add(grid::textGrob("MONTHLY", x = (left + divider) / 2, y = 0.866,
+                         default.units = "npc",
+                         gp = grid::gpar(col = ink, fontsize = 9, fontface = "bold")))
+      add(grid::textGrob("QUARTERLY", x = (divider + right) / 2, y = 0.866,
+                         default.units = "npc",
+                         gp = grid::gpar(col = ink, fontsize = 8, fontface = "bold")))
+      
     }
-    add(grid::textGrob("MONTHLY", x = (left + divider) / 2, y = 0.866,
-                       default.units = "npc",
-                       gp = grid::gpar(col = ink, fontsize = 9, fontface = "bold")))
-    add(grid::textGrob("QUARTERLY", x = (divider + right) / 2, y = 0.866,
-                       default.units = "npc",
-                       gp = grid::gpar(col = ink, fontsize = 8, fontface = "bold")))
     
     for (j in seq_len(n_models)) {
       bottom <- panel_bottom[j]
@@ -520,8 +585,10 @@ plot_loading_structure <- function(fit, filename = NULL,
           gp = grid::gpar(col = grDevices::adjustcolor("white", 0.35),
                           lwd = 0.35)))
       }
-      add_line(divider, bottom, divider, bottom + panel_height,
-               colour = "#46545F", linewidth = 0.85)
+      if (mixed_frequency) {
+        add_line(divider, bottom, divider, bottom + panel_height,
+                 colour = "#46545F", linewidth = 0.85)
+      }
       
       if (show_indicators) {
         step <- max(1L, ceiling(p2 / 10L))
@@ -603,12 +670,12 @@ run_loading_structure_comparison <- function(
     dgp_params, r = c(2L, 1L),
     out_dir = "MonteCarlo_simulation/results/loading_structure",
     rhoF_factors = NULL, target_weights = NULL,
-    Lproxy = NULL, projected_updates = 1L) {
+    Lproxy = NULL, projected_updates = 1L, monthly_only = FALSE) {
   r <- as.integer(r)
   loading_factor_labels(r) # validate early
   sim <- simulate_loading_dgp(
     dgp_params, r = r, rhoF_factors = rhoF_factors,
-    target_weights = target_weights)
+    target_weights = target_weights, monthly_only = monthly_only)
   fit <- estimate_loading_structure(
     sim, Lproxy = Lproxy, projected_updates = projected_updates)
   
@@ -634,6 +701,12 @@ run_loading_structure_comparison <- function(
   utils::write.csv(fit$separability,
                    file.path(out_dir, "05_rank_one_shares.csv"),
                    row.names = FALSE)
+  # Save the actual common proxies for reproducibility and inspection.
+  if (identical(fit$proxy_method, "common_vector_tprf_residuals")) {
+    utils::write.csv(fit$proxy_raw,
+                     file.path(out_dir, "07_common_proxies.csv"),
+                     row.names = FALSE)
+  }
   saveRDS(list(sim = sim, fit = fit),
           file.path(out_dir, "06_sim_and_fit.rds"))
   print(fit$metrics)
