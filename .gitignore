@@ -5,8 +5,10 @@
 !/.gitignore
 
 # Exclude datasets and generated results from the public repository.
-/Matrix-MF-TPRF_Replication/data/
+/Matrix-MF-TPRF_Replication/data/raw/
+/Matrix-MF-TPRF_Replication/data/transformed/
 /Matrix-MF-TPRF_Replication/results/
+/Matrix-MF-TPRF_Replication/scripts/00_data/00_variable_selection.R
 
 # Exclude local R state and machine-specific files.
 .Rhistory
