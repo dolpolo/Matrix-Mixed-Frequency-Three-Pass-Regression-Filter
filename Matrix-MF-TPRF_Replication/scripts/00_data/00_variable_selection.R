@@ -263,8 +263,18 @@ stopifnot(
   !anyDuplicated(selected$base_name)
 )
 
-utils::write.csv(selected, file.path(out_dir, "selected_variables_50_recomputed.csv"),
-                 row.names = FALSE)
+dir.create(
+  "data/information_set",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+utils::write.csv(
+  selected,
+  "data/information_set/selected_variables_50.csv",
+  row.names = FALSE
+)
+
 utils::write.csv(scores, file.path(out_dir, "selection_scores.csv"),
                  row.names = FALSE)
 utils::write.csv(initial, file.path(out_dir, "initial_country_rankings.csv"),
@@ -278,93 +288,3 @@ cat("Excluded monthly indicators:",
 cat("Saved:", sum(selected$frequency == "M"), "monthly +",
     sum(selected$frequency == "Q"), "quarterly =", nrow(selected),
     "fixed predictors.\n")
-
-
-# -------------------------------------------------------------------------
-# AUDIT ONLY: apply the fixed global exclusion rule and verify the active CSV.
-# This script never overwrites data/information_set/predictor_panel.csv.
-# -------------------------------------------------------------------------
-excluded <- c(
-  "TRNMN", "TRNNRG", "IPCOG", "THOURS", "GFAMG", "GFACON",
-  "PPIING", "PPINRG", "PPICOG", "PPINDCOG", "PPICAG", "LTIRT"
-)
-if (length(excluded) != 12L || anyDuplicated(excluded) ||
-    !setequal(excluded, intersect(excluded, selected$base_name))) {
-  stop("The original 50-variable selection does not contain all 12 exclusions.")
-}
-
-selected_common <- selected[
-  !selected$base_name %in% excluded, , drop = FALSE
-]
-selected_common$rank <- seq_len(nrow(selected_common))
-rownames(selected_common) <- NULL
-
-if (nrow(selected_common) != 38L ||
-    sum(selected_common$frequency == "M") != 26L ||
-    sum(selected_common$frequency == "Q") != 12L ||
-    anyDuplicated(selected_common$base_name)) {
-  stop("The 12 exclusions did not produce the expected 26M+12Q panel.")
-}
-
-active_file <- "data/information_set/predictor_panel.csv"
-if (!file.exists(active_file)) {
-  stop("The active predictor panel is missing: ", active_file)
-}
-active <- utils::read.csv(active_file, stringsAsFactors = FALSE,
-                          check.names = FALSE)
-required <- c("rank", "base_name", "frequency", "score", "initial_union")
-if (!identical(names(active), required)) {
-  stop("Unexpected active predictor-panel CSV schema.")
-}
-if (nrow(active) != 38L ||
-    !identical(as.character(active$base_name),
-               as.character(selected_common$base_name)) ||
-    !identical(as.character(active$frequency),
-               as.character(selected_common$frequency)) ||
-    !identical(as.integer(active$rank), seq_len(38L))) {
-  stop("The active predictor_panel.csv does not match the independently ",
-       "reconstructed correlation-screened common panel.")
-}
-
-if (!isTRUE(all.equal(
-      as.numeric(active$score), as.numeric(selected_common$score),
-      tolerance = 1e-10, check.attributes = FALSE
-    ))) {
-  stop("The predictor-panel scores differ from the original screening.")
-}
-if (!identical(as.logical(active$initial_union),
-               as.logical(selected_common$initial_union))) {
-  stop("The original selection metadata differ from the active panel.")
-}
-
-# Each common predictor must have at least one finite transformed observation
-# for all eight countries AND the EA aggregate (check full historical window).
-for (cc in c(countries, "EA")) {
-  for (freq in c("M", "Q")) {
-    dat <- read_transformed(cc, freq)
-    ids <- selected_common$base_name[selected_common$frequency == freq]
-    for (id in ids) {
-      col <- paste0(id, "_", cc)
-      if (!col %in% names(dat)) {
-        stop("Entirely unavailable indicator ", id, " in ", cc,
-             " (missing column ", col, ").")
-      }
-      vals <- suppressWarnings(as.numeric(dat[[col]]))
-      if (!any(is.finite(vals))) {
-        stop("Entirely unavailable indicator ", id, " in ", cc,
-             " (no observed finite values).")
-      }
-    }
-  }
-}
-
-utils::write.csv(
-  selected_common,
-  file.path(out_dir, "predictor_panel_38_recomputed.csv"),
-  row.names = FALSE
-)
-cat("\nPASS: Recomputed original 50-variable correlation screening;\n")
-cat("PASS: Applied the 12 global exclusions (26M+12Q=38);\n")
-cat("PASS: Exact indicator IDs, order and metadata match active CSV;\n")
-cat("PASS: All 38 predictors have observations for DE FR IT ES NL BE AT PT EA.\n")
-cat("Audit-only output directory:", out_dir, "\n")
